@@ -555,7 +555,28 @@ export default function CRMMetas() {
                       {sections.map(s => {
                         const planned = getGeralGoal(s.metric);
                         if (planned <= 0) return null;
-                        const mtd = totalBizDays > 0 ? (planned / totalBizDays) * elapsedBizDays : 0;
+                        // MTD acumulado com planejamento rolante (mesma lógica da tabela diária):
+                        // dias que não bateram a meta carregam a sobra para os dias seguintes.
+                        const bizDayFlagsAll = allMonthDays.map(d => isBusinessDay(d));
+                        const bizDaysFromIdx: number[] = [];
+                        let cfe = 0;
+                        for (let i = allMonthDays.length - 1; i >= 0; i--) {
+                          if (bizDayFlagsAll[i]) cfe++;
+                          bizDaysFromIdx[i] = cfe;
+                        }
+                        let accPlannedMtd = 0;
+                        let accPlannedBefore = 0;
+                        for (let i = 0; i < allMonthDays.length; i++) {
+                          const d = allMonthDays[i];
+                          if (d > today) break;
+                          if (!bizDayFlagsAll[i]) continue;
+                          const remBiz = bizDaysFromIdx[i];
+                          const remGoal = Math.max(0, planned - accPlannedBefore);
+                          const dayPlanned = (remBiz > 0 && remGoal > 0) ? remGoal / remBiz : 0;
+                          accPlannedBefore += dayPlanned;
+                          accPlannedMtd = Math.min(planned, accPlannedBefore);
+                        }
+                        const mtd = accPlannedMtd;
                         const saldoMtd = s.realized - mtd;
                         const enerlightValue = enerlightByType[s.metric] || 0;
                         const realizedSemEnerlight = s.realized - enerlightValue;
