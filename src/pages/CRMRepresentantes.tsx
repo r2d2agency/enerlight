@@ -17,8 +17,9 @@ import {
   useRepresentatives, useRepresentative, useRepresentativeDashboard, useRepresentativeMutations,
   useRepresentativeDeals, useIndicatorSegments, Representative, IndicatorArea, IndicatorType,
   useIndicatorHistory, useIndicatorHistoryMutations, useCreateScheduledMessage, useScheduledMessagesByPhone,
-  useIndicatorSources, useIndicatorSourceMutations
+  useIndicatorSources, useIndicatorSourceMutations, useCompanyDashboard
 } from "@/hooks/use-representatives";
+import { maskDocument, documentKind } from "@/lib/document";
 
 
 import { useCRMMyTeam, CRMDeal, useCRMTaskMutations, useCRMTasks } from "@/hooks/use-crm";
@@ -62,6 +63,9 @@ interface FormState {
   segment_ids: string[];
   areas: IndicatorArea[];
   source: string;
+  document_type: "pf" | "pj" | "";
+  trade_name: string;
+  parent_id: string;
 }
 
 const emptyForm: FormState = {
@@ -69,6 +73,7 @@ const emptyForm: FormState = {
   address: "", zip_code: "", commission_percent: "5", notes: "", linked_user_id: "",
   linked_user_ids: [],
   indicator_type: "representante", segment_ids: [], areas: [], source: "",
+  document_type: "", trade_name: "", parent_id: "",
 };
 
 
@@ -84,6 +89,7 @@ export default function CRMRepresentantes() {
   const [ownerFilter, setOwnerFilter] = useState<string>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [viewMode, setViewMode] = useState<"list" | "pipeline">("list");
+  const [grouped, setGrouped] = useState(false);
 
   const [selectedRepId, setSelectedRepId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
@@ -111,6 +117,10 @@ export default function CRMRepresentantes() {
   const selectedRep = fullSelectedRep || selectedRepFromList;
   
   const { data: dashboard, isLoading: loadingDash } = useRepresentativeDashboard(selectedRepId, startDate, endDate);
+  const { data: companyDashboard, isLoading: loadingCompany } = useCompanyDashboard(
+    selectedRepId && selectedRep && (selectedRep as any).document_type === "pj" ? selectedRepId : null,
+    startDate, endDate
+  );
 
   const { data: repDeals, isLoading: loadingDeals } = useRepresentativeDeals(selectedRepId, startDate, endDate, dealStatusFilter);
   const { data: orgMembers } = useCRMMyTeam();
@@ -164,6 +174,9 @@ export default function CRMRepresentantes() {
         segment_ids: editingRep.segment_ids || [],
         areas: editingRep.areas || [],
         source: editingRep.source || "",
+        document_type: (editingRep.document_type as "pf" | "pj") || "",
+        trade_name: editingRep.trade_name || "",
+        parent_id: editingRep.parent_id || "",
       });
     }
   }, [editingRep]);
@@ -199,6 +212,9 @@ export default function CRMRepresentantes() {
       indicator_type: (rep.indicator_type as IndicatorType) || "representante",
       segment_ids: rep.segment_ids || [],
       source: rep.source || "",
+      document_type: (rep.document_type as "pf" | "pj") || "",
+      trade_name: rep.trade_name || "",
+      parent_id: rep.parent_id || "",
 
     });
     setFormOpen(true);
@@ -207,9 +223,15 @@ export default function CRMRepresentantes() {
   const handleSave = () => {
     if (!form.name.trim()) return;
     if (createRepresentative.isPending || updateRepresentative.isPending) return;
+    const kind = documentKind(form.cpf_cnpj);
+    if (kind === "invalid") {
+      toast.error("CPF/CNPJ inválido. Confira os dígitos.");
+      return;
+    }
     const data = {
       ...form,
       commission_percent: Number(form.commission_percent) || 0,
+      parent_id: form.parent_id || null,
     };
     if (editingRepId) {
       updateRepresentative.mutate({ id: editingRepId, ...data }, { onSuccess: () => { setFormOpen(false); setEditingRepId(null); } });
@@ -326,6 +348,64 @@ export default function CRMRepresentantes() {
                     <p className="text-xs text-muted-foreground">{formatCurrency(dashboard.lost_value)}</p>
                   </CardContent></Card>
                 </div>
+
+                {selectedRep.document_type === "pj" && (
+                  <Card>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-medium flex items-center gap-2">
+                        <Building2 className="h-4 w-4" /> Visão da Empresa
+                        {loadingCompany && <Skeleton className="h-4 w-16" />}
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent>
+                      {companyDashboard?.company ? (
+                        <div className="space-y-4">
+                          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                            <div className="rounded-lg border p-3">
+                              <p className="text-[10px] uppercase text-muted-foreground font-bold">Representantes</p>
+                              <p className="text-xl font-bold">{companyDashboard.company.members_count}</p>
+                            </div>
+                            <div className="rounded-lg border p-3">
+                              <p className="text-[10px] uppercase text-muted-foreground font-bold">Comissão da Empresa</p>
+                              <p className="text-xl font-bold text-primary">{formatCurrency(companyDashboard.total_commission)}</p>
+                              <p className="text-[10px] text-muted-foreground">{companyDashboard.company.commission_percent}% sobre ganhas</p>
+                            </div>
+                            <div className="rounded-lg border p-3">
+                              <p className="text-[10px] uppercase text-muted-foreground font-bold">Potencial</p>
+                              <p className="text-xl font-bold text-amber-600">{formatCurrency(companyDashboard.potential_commission)}</p>
+                            </div>
+                            <div className="rounded-lg border p-3">
+                              <p className="text-[10px] uppercase text-muted-foreground font-bold">Ganhas</p>
+                              <p className="text-xl font-bold text-green-600">{formatCurrency(companyDashboard.won_value)}</p>
+                              <p className="text-[10px] text-muted-foreground">{companyDashboard.won_deals} negociações</p>
+                            </div>
+                          </div>
+
+                          <div>
+                            <p className="text-xs font-medium text-muted-foreground mb-2">Por representante</p>
+                            {companyDashboard.members.length === 0 ? (
+                              <p className="text-sm text-muted-foreground">Nenhum representante vinculado a esta empresa.</p>
+                            ) : (
+                              <div className="divide-y rounded-lg border">
+                                {companyDashboard.members.map(m => (
+                                  <div key={m.id} className="flex items-center justify-between px-3 py-2 text-sm">
+                                    <span className="font-medium truncate">{m.name}</span>
+                                    <span className="text-xs text-muted-foreground">
+                                      {m.won_deals} ganhas • {formatCurrency(m.won_value)}
+                                    </span>
+                                    <span className="font-semibold text-primary">{formatCurrency(m.commission)}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">Sem dados da empresa.</p>
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
 
                 {dashboard.loss_reasons.length > 0 && (
                   <Card>
@@ -1027,6 +1107,15 @@ export default function CRMRepresentantes() {
               <LayoutDashboard className="h-3.5 w-3.5" /> Pipeline
             </ToggleGroupItem>
           </ToggleGroup>
+
+          <Button
+            variant={grouped ? "default" : "outline"}
+            size="sm"
+            className="h-8 text-xs gap-1.5"
+            onClick={() => setGrouped(g => !g)}
+          >
+            <Building2 className="h-3.5 w-3.5" /> Agrupar por empresa
+          </Button>
         </div>
 
         {/* Dashboard Global */}
@@ -1127,6 +1216,69 @@ export default function CRMRepresentantes() {
               <p className="text-sm mt-1">Cadastre parceiros, representantes ou indicadores para gerenciar áreas e segmentos.</p>
             </CardContent>
           </Card>
+        ) : grouped ? (
+          <div className="grid gap-4">
+            {(() => {
+              const reps = representatives || [];
+              const companies = reps.filter(r => r.document_type === "pj" || (r.members_count || 0) > 0);
+              const childrenOf = (cid: string) => reps.filter(r => r.parent_id === cid);
+              const linkedIds = new Set(reps.filter(r => r.parent_id).map(r => r.id));
+              const loose = reps.filter(r => !linkedIds.has(r.id) && !companies.some(c => c.id === r.id));
+              const renderRep = (rep: Representative) => {
+                const t = (rep.indicator_type as IndicatorType) || "representante";
+                return (
+                  <div key={rep.id} className="flex items-center justify-between gap-2 py-2 px-3 rounded-md hover:bg-muted/50 cursor-pointer"
+                    onClick={() => setSelectedRepId(rep.id)}>
+                    <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-medium truncate">{rep.name}</span>
+                      <Badge variant="outline" className={`${TYPE_COLORS[t]} text-[10px]`}>{TYPE_LABELS[t]}</Badge>
+                      <Badge variant="outline" className="text-[10px]"><Percent className="h-3 w-3 mr-1" />{rep.commission_percent}%</Badge>
+                      {rep.city && <span className="text-xs text-muted-foreground">{rep.city}{rep.state ? `/${rep.state}` : ""}</span>}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-xs font-medium">{rep.open_deals_count || 0} neg.</p>
+                      <p className="text-[10px] text-muted-foreground">{formatCurrency(rep.open_deals_value || 0)}</p>
+                    </div>
+                  </div>
+                );
+              };
+              return (
+                <>
+                  {companies.map(company => {
+                    const members = childrenOf(company.id);
+                    return (
+                      <Card key={company.id}>
+                        <CardContent className="py-3">
+                          <div className="flex items-center justify-between gap-2 cursor-pointer" onClick={() => setSelectedRepId(company.id)}>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Building2 className="h-4 w-4 text-primary shrink-0" />
+                              <p className="font-semibold truncate">{company.trade_name || company.name}</p>
+                              {company.document_type === "pj" && <Badge variant="secondary" className="text-[10px]">Empresa</Badge>}
+                              <Badge variant="outline" className="text-[10px]"><Percent className="h-3 w-3 mr-1" />{company.commission_percent}%</Badge>
+                            </div>
+                            <Badge variant="secondary" className="text-xs gap-1 shrink-0">
+                              <Users className="h-3 w-3" />{members.length}
+                            </Badge>
+                          </div>
+                          {members.length > 0 && (
+                            <div className="mt-2 ml-6 border-l pl-2 divide-y">
+                              {members.map(renderRep)}
+                            </div>
+                          )}
+                        </CardContent>
+                      </Card>
+                    );
+                  })}
+                  {loose.length > 0 && (
+                    <Card>
+                      <CardHeader className="py-3 px-4"><CardTitle className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Sem empresa vinculada</CardTitle></CardHeader>
+                      <CardContent className="pt-0 divide-y">{loose.map(renderRep)}</CardContent>
+                    </Card>
+                  )}
+                </>
+              );
+            })()}
+          </div>
         ) : (
           <div className="grid gap-3">
             {representatives.map(rep => {
@@ -1138,11 +1290,22 @@ export default function CRMRepresentantes() {
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <p className="font-medium truncate">{rep.name}</p>
+                          <p className="font-medium truncate">{rep.trade_name || rep.name}</p>
+                          {rep.document_type && (
+                            <Badge variant="secondary" className="shrink-0 text-[10px] gap-1">
+                              {rep.document_type === "pj" ? <Building2 className="h-3 w-3" /> : <User className="h-3 w-3" />}
+                              {rep.document_type === "pj" ? "Empresa" : "Pessoa"}
+                            </Badge>
+                          )}
                           <Badge variant="outline" className={TYPE_COLORS[t]}>{TYPE_LABELS[t]}</Badge>
                           <Badge variant="outline" className="shrink-0">
                             <Percent className="h-3 w-3 mr-1" />{rep.commission_percent}%
                           </Badge>
+                          {!!rep.members_count && (
+                            <Badge variant="secondary" className="shrink-0 text-xs gap-1">
+                              <Users className="h-3 w-3" />{rep.members_count} {rep.members_count === 1 ? "representante" : "representantes"}
+                            </Badge>
+                          )}
                           {!!rep.areas_count && (
                             <Badge variant="secondary" className="shrink-0 text-xs gap-1">
                               <MapPin className="h-3 w-3" />{rep.areas_count} {rep.areas_count === 1 ? "área" : "áreas"}
@@ -1150,6 +1313,11 @@ export default function CRMRepresentantes() {
                           )}
                         </div>
                         <div className="flex items-center gap-4 mt-1 text-sm text-muted-foreground flex-wrap">
+                          {rep.parent_name && (
+                            <span className="flex items-center gap-1">
+                              <Building2 className="h-3 w-3" />{rep.parent_trade_name || rep.parent_name}
+                            </span>
+                          )}
                           {rep.city && <span>{rep.city}{rep.state ? `/${rep.state}` : ""}</span>}
                           {rep.phone && <span>{rep.phone}</span>}
                           {(rep.linked_user_names && rep.linked_user_names.length > 0
@@ -1223,9 +1391,27 @@ export default function CRMRepresentantes() {
               </div>
 
               <div className="space-y-2">
-                <Label>Nome *</Label>
-                <Input value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} placeholder="Nome completo" />
+                <Label>Pessoa ou Empresa</Label>
+                <Select value={form.document_type || "__none__"} onValueChange={v => setForm(f => ({ ...f, document_type: (v === "__none__" ? "" : v) as "pf" | "pj" | "" }))}>
+                  <SelectTrigger><SelectValue placeholder="Não definido" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">Não definido</SelectItem>
+                    <SelectItem value="pf">Pessoa física</SelectItem>
+                    <SelectItem value="pj">Empresa (recebe a comissão)</SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
+
+              <div className="space-y-2">
+                <Label>Nome *</Label>
+                <Input value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} placeholder={form.document_type === "pj" ? "Razão social" : "Nome completo"} />
+              </div>
+              {form.document_type === "pj" && (
+                <div className="space-y-2">
+                  <Label>Nome Fantasia</Label>
+                  <Input value={form.trade_name} onChange={e => setForm(f => ({ ...f, trade_name: e.target.value }))} placeholder="Nome fantasia da empresa" />
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2"><Label>Email</Label>
                   <Input value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} /></div>
@@ -1233,10 +1419,46 @@ export default function CRMRepresentantes() {
                   <Input value={form.phone} onChange={e => setForm(f => ({ ...f, phone: e.target.value }))} /></div>
               </div>
               <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2"><Label>CPF/CNPJ</Label>
-                  <Input value={form.cpf_cnpj} onChange={e => setForm(f => ({ ...f, cpf_cnpj: e.target.value }))} /></div>
+                <div className="space-y-2">
+                  <Label>CPF/CNPJ</Label>
+                  <Input
+                    value={form.cpf_cnpj}
+                    placeholder="000.000.000-00 ou 00.000.000/0000-00"
+                    onChange={e => {
+                      const masked = maskDocument(e.target.value);
+                      const kind = documentKind(masked);
+                      setForm(f => ({
+                        ...f,
+                        cpf_cnpj: masked,
+                        // preenche o tipo automaticamente a partir do documento
+                        document_type: kind === "cpf" ? "pf" : kind === "cnpj" ? "pj" : f.document_type,
+                      }));
+                    }}
+                    className={documentKind(form.cpf_cnpj) === "invalid" ? "border-destructive" : ""}
+                  />
+                  {documentKind(form.cpf_cnpj) === "invalid" && (
+                    <p className="text-xs text-destructive">CPF/CNPJ inválido</p>
+                  )}
+                </div>
                 <div className="space-y-2"><Label>Comissão (%)</Label>
                   <Input type="number" min="0" max="100" step="0.5" value={form.commission_percent} onChange={e => setForm(f => ({ ...f, commission_percent: e.target.value }))} /></div>
+              </div>
+              <div className="space-y-2">
+                <Label>Empresa de Representação (opcional)</Label>
+                <Select value={form.parent_id || "__none__"} onValueChange={v => setForm(f => ({ ...f, parent_id: v === "__none__" ? "" : v }))}>
+                  <SelectTrigger><SelectValue placeholder="Vincular a uma empresa" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">Sem empresa (independente)</SelectItem>
+                    {(representatives || [])
+                      .filter(r => r.id !== editingRepId)
+                      .map(r => (
+                        <SelectItem key={r.id} value={r.id}>
+                          {r.trade_name || r.name}{r.document_type === "pj" ? " (empresa)" : ""}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">A comissão do grupo é calculada pela comissão da empresa.</p>
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2"><Label>Cidade</Label>

@@ -35,6 +35,13 @@ export interface Representative {
   areas?: IndicatorArea[];
   areas_count?: number;
   source?: string | null;
+  document_type?: "pf" | "pj" | null;
+  trade_name?: string | null;
+  parent_id?: string | null;
+  parent_name?: string | null;
+  parent_trade_name?: string | null;
+  parent_cpf_cnpj?: string | null;
+  members_count?: number;
   created_at: string;
   open_deals_count?: number;
   open_deals_value?: number;
@@ -127,6 +134,52 @@ export function useRepresentativeDashboard(id: string | null, startDate?: string
       if (endDate) params.append("end_date", endDate);
       const qs = params.toString();
       return api<RepresentativeDashboard>(`/api/crm/representatives/${id}/dashboard${qs ? `?${qs}` : ""}`);
+    },
+    enabled: !!id,
+  });
+}
+
+export interface CompanyDashboardMember {
+  id: string;
+  name: string;
+  commission_percent: number;
+  open_deals: number;
+  open_value: number;
+  won_deals: number;
+  won_value: number;
+  commission: number;
+}
+
+export interface CompanyDashboard {
+  company: {
+    id: string;
+    name: string;
+    trade_name?: string | null;
+    cpf_cnpj?: string | null;
+    commission_percent: number;
+    members_count: number;
+  } | null;
+  total_commission: number;
+  potential_commission: number;
+  open_deals: number;
+  open_value: number;
+  won_deals: number;
+  won_value: number;
+  lost_deals: number;
+  lost_value: number;
+  members: CompanyDashboardMember[];
+}
+
+export function useCompanyDashboard(id: string | null, startDate?: string, endDate?: string) {
+  return useQuery({
+    queryKey: ["crm-company-dashboard", id, startDate, endDate],
+    queryFn: async () => {
+      if (!id) return null;
+      const params = new URLSearchParams();
+      if (startDate) params.append("start_date", startDate);
+      if (endDate) params.append("end_date", endDate);
+      const qs = params.toString();
+      return api<CompanyDashboard>(`/api/crm/representatives/company/${id}/dashboard${qs ? `?${qs}` : ""}`);
     },
     enabled: !!id,
   });
