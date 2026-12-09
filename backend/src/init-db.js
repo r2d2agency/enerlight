@@ -3524,6 +3524,16 @@ EXCEPTION WHEN others THEN null; END $$;
 
 UPDATE crm_representatives SET indicator_type = 'representante' WHERE indicator_type IS NULL;
 
+-- Pessoa física (pf) x jurídica (pj) e hierarquia empresa -> representantes
+-- A empresa de representação (pj) recebe a comissão e agrupa os representantes (pf) vinculados.
+DO $$ BEGIN
+  ALTER TABLE crm_representatives ADD COLUMN IF NOT EXISTS document_type VARCHAR(2);
+  ALTER TABLE crm_representatives ADD COLUMN IF NOT EXISTS trade_name VARCHAR(255);
+  ALTER TABLE crm_representatives ADD COLUMN IF NOT EXISTS parent_id UUID REFERENCES crm_representatives(id) ON DELETE SET NULL;
+EXCEPTION WHEN others THEN null; END $$;
+
+CREATE INDEX IF NOT EXISTS idx_crm_representatives_parent ON crm_representatives(parent_id);
+
 -- Áreas de atuação (N por indicador, com raio em km)
 CREATE TABLE IF NOT EXISTS crm_indicator_areas (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

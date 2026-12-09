@@ -5144,6 +5144,7 @@ router.get('/representatives', async (req, res) => {
     if (!org) return res.status(403).json({ error: 'No organization' });
     try { await ensureIndicatorSourcesSchema(); } catch(_){}
     try { await ensureRepLinksSchema(); } catch(_){}
+    try { await ensureIndicatorHierarchySchema(); } catch(_){}
 
 
     const { search, type, owner_id, source } = req.query;
@@ -5182,9 +5183,14 @@ router.get('/representatives', async (req, res) => {
         ), '[]'::json) as linked_user_names,
         (SELECT COUNT(*) FROM crm_deals d WHERE d.representative_id = r.id AND d.status = 'open') as open_deals_count,
         (SELECT COALESCE(SUM(d.value), 0) FROM crm_deals d WHERE d.representative_id = r.id AND d.status = 'open') as open_deals_value,
-        (SELECT COUNT(*) FROM crm_indicator_areas a WHERE a.representative_id = r.id) as areas_count
+        (SELECT COUNT(*) FROM crm_indicator_areas a WHERE a.representative_id = r.id) as areas_count,
+        (SELECT COUNT(*) FROM crm_representatives ch WHERE ch.parent_id = r.id) as members_count,
+        p.name as parent_name,
+        p.trade_name as parent_trade_name,
+        p.cpf_cnpj as parent_cpf_cnpj
        FROM crm_representatives r
        LEFT JOIN users u ON u.id = r.linked_user_id
+       LEFT JOIN crm_representatives p ON p.id = r.parent_id
        WHERE r.organization_id = $1${filters}
        ORDER BY r.name`,
       params
@@ -5300,6 +5306,108 @@ router.get('/representatives/:id', async (req, res, next) => {
     res.json({ ...result.rows[0], areas, linked_user_ids, linked_user_names });
   } catch (error) {
     console.error('Error fetching representative:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Visão da empresa de representação: comissão da empresa + comissão dos representantes vinculados
+router.get('/representatives/company/:id/dashboard', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    try { await ensureIndicatorHierarchySchema(); } catch(_){}
+
+    const { start_date, end_date } = req.query;
+
+    const companyResult = await query(
+      `SELECT id, name, trade_name, cpf_cnpj, commission_percent FROM crm_representatives
+       WHERE id = $1 AND organization_id = $2`,
+      [req.params.id, org.organization_id]
+    );
+    const company = companyResult.rows[0];
+    if (!company) return res.status(404).json({ error: 'Empresa não encontrada' });
+
+    const membersResult = await query(
+      `SELECT id, name, commission_percent, is_active FROM crm_representatives
+       WHERE parent_id = $1 AND organization_id = $2 ORDER BY name`,
+      [req.params.id, org.organization_id]
+    );
+
+    // Todos os ids do grupo: a própria empresa + representantes vinculados
+    const groupIds = [company.id, ...membersResult.rows.map(r => r.id)];
+    const dateFilter = start_date && end_date ? ` AND d.created_at >= $3 AND d.created_at <= $4` : '';
+    const params = [groupIds, org.organization_id];
+    if (start_date && end_date) params.push(start_date, end_date + 'T23:59:59');
+
+    const aggResult = await query(
+      `SELECT
+         COUNT(*) FILTER (WHERE d.status = 'open') as open_deals,
+         COALESCE(SUM(d.value) FILTER (WHERE d.status = 'open'), 0) as open_value,
+         COUNT(*) FILTER (WHERE d.status = 'won') as won_deals,
+         COALESCE(SUM(d.value) FILTER (WHERE d.status = 'won'), 0) as won_value,
+         COUNT(*) FILTER (WHERE d.status = 'lost') as lost_deals,
+         COALESCE(SUM(d.value) FILTER (WHERE d.status = 'lost'), 0) as lost_value
+       FROM crm_deals d
+       WHERE d.representative_id = ANY($1::uuid[]) AND d.organization_id = $2${dateFilter}`,
+      params
+    );
+    const agg = aggResult.rows[0] || {};
+
+    // Por representante, para a visão "por indicador"
+    const memberParams = [groupIds];
+    let memberDateFilter = '';
+    if (start_date && end_date) {
+      memberDateFilter = ` AND d.created_at >= $2 AND d.created_at <= $3`;
+      memberParams.push(start_date, end_date + 'T23:59:59');
+    }
+    const perMember = await query(
+      `SELECT r.id, r.name, r.commission_percent,
+         COUNT(d.id) FILTER (WHERE d.status = 'open') as open_deals,
+         COALESCE(SUM(d.value) FILTER (WHERE d.status = 'open'), 0) as open_value,
+         COUNT(d.id) FILTER (WHERE d.status = 'won') as won_deals,
+         COALESCE(SUM(d.value) FILTER (WHERE d.status = 'won'), 0) as won_value
+       FROM crm_representatives r
+       LEFT JOIN crm_deals d ON d.representative_id = r.id${memberDateFilter}
+       WHERE r.id = ANY($1::uuid[])
+       GROUP BY r.id, r.name, r.commission_percent
+       ORDER BY won_value DESC`,
+      memberParams
+    );
+
+    const companyRate = Number(company.commission_percent || 0) / 100;
+    res.json({
+      company: {
+        id: company.id,
+        name: company.name,
+        trade_name: company.trade_name,
+        cpf_cnpj: company.cpf_cnpj,
+        commission_percent: Number(company.commission_percent || 0),
+        members_count: membersResult.rows.length,
+      },
+      // comissão consolidada calculada sobre a comissão da EMPRESA (é ela que recebe)
+      total_commission: Number(agg.won_value || 0) * companyRate,
+      potential_commission: Number(agg.open_value || 0) * companyRate,
+      open_deals: Number(agg.open_deals || 0),
+      open_value: Number(agg.open_value || 0),
+      won_deals: Number(agg.won_deals || 0),
+      won_value: Number(agg.won_value || 0),
+      lost_deals: Number(agg.lost_deals || 0),
+      lost_value: Number(agg.lost_value || 0),
+      members: perMember.rows.map(m => ({
+        ...m,
+        open_deals: Number(m.open_deals || 0),
+        open_value: Number(m.open_value || 0),
+        won_deals: Number(m.won_deals || 0),
+        won_value: Number(m.won_value || 0),
+        commission_percent: Number(m.commission_percent || 0),
+        commission: Number(m.won_value || 0) * companyRate,
+      })),
+    });
+  } catch (error) {
+    if (isMissingSchemaError(error)) {
+      return res.json({ company: null, total_commission: 0, potential_commission: 0, open_deals: 0, open_value: 0, won_deals: 0, won_value: 0, lost_deals: 0, lost_value: 0, members: [] });
+    }
+    console.error('Error fetching company dashboard:', error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -5444,6 +5552,63 @@ async function saveIndicatorAreas(repId, areas) {
   }
 }
 
+// Empresa (pj) -> representantes (pf): document_type, trade_name, parent_id
+async function ensureIndicatorHierarchySchema() {
+  try {
+    await query(`ALTER TABLE crm_representatives ADD COLUMN IF NOT EXISTS document_type VARCHAR(2)`);
+    await query(`ALTER TABLE crm_representatives ADD COLUMN IF NOT EXISTS trade_name VARCHAR(255)`);
+    await query(`ALTER TABLE crm_representatives ADD COLUMN IF NOT EXISTS parent_id UUID REFERENCES crm_representatives(id) ON DELETE SET NULL`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_crm_representatives_parent ON crm_representatives(parent_id)`);
+  } catch(_) {}
+}
+
+// CPF/CNPJ: só dígitos + validação de dígito verificador. Retorna null quando válido
+// no formato esperado, ou uma mensagem de erro.
+function normalizeDocument(value) {
+  return String(value || '').replace(/\D/g, '');
+}
+
+function isValidCpf(digits) {
+  if (digits.length !== 11 || /^(\d)\1{10}$/.test(digits)) return false;
+  for (let t = 9; t < 11; t++) {
+    let sum = 0;
+    for (let i = 0; i < t; i++) sum += Number(digits[i]) * (t + 1 - i);
+    const d = ((sum * 10) % 11) % 10;
+    if (Number(digits[t]) !== d) return false;
+  }
+  return true;
+}
+
+function isValidCnpj(digits) {
+  if (digits.length !== 14 || /^(\d)\1{13}$/.test(digits)) return false;
+  const calc = (base) => {
+    const weights = base.length === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    const sum = base.split('').reduce((acc, n, i) => acc + Number(n) * weights[i], 0);
+    const r = sum % 11;
+    return r < 2 ? 0 : 11 - r;
+  };
+  const d1 = calc(digits.slice(0, 12));
+  const d2 = calc(digits.slice(0, 13));
+  return Number(digits[12]) === d1 && Number(digits[13]) === d2;
+}
+
+// Documento vazio é aceito (campo opcional); preenchido precisa ser CPF ou CNPJ válido.
+function validateDocument(value) {
+  const digits = normalizeDocument(value);
+  if (!digits) return null;
+  if (isValidCpf(digits) || isValidCnpj(digits)) return null;
+  return 'CPF/CNPJ inválido';
+}
+
+// Deriva pf/pj do documento quando o cliente não informa document_type.
+function resolveDocumentType(docType, document) {
+  if (docType === 'pf' || docType === 'pj') return docType;
+  const digits = normalizeDocument(document);
+  if (digits.length === 14) return 'pj';
+  if (digits.length === 11) return 'pf';
+  return null;
+}
+
 // ============== N:N Representative <-> Users (multi-vendor) ==============
 async function ensureRepLinksSchema() {
   try {
@@ -5484,14 +5649,28 @@ router.post('/representatives', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const { name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent, notes, linked_user_id, linked_user_ids, indicator_type, segment_ids, areas, source } = req.body;
+    const { name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent, notes, linked_user_id, linked_user_ids, indicator_type, segment_ids, areas, source, document_type, trade_name, parent_id } = req.body;
     if (source !== undefined) { try { await ensureIndicatorSourcesSchema(); } catch(_){} }
+    try { await ensureIndicatorHierarchySchema(); } catch(_){}
+
+    const docError = validateDocument(cpf_cnpj);
+    if (docError) return res.status(400).json({ error: docError });
+    const docType = resolveDocumentType(document_type, cpf_cnpj);
+
+    // parent_id precisa ser uma empresa (pj) da mesma organização
+    let parent = null;
+    if (parent_id) {
+      const pr = await query(`SELECT id, document_type FROM crm_representatives WHERE id = $1 AND organization_id = $2`, [parent_id, org.organization_id]);
+      if (!pr.rows[0]) return res.status(400).json({ error: 'Empresa vinculada inválida' });
+      parent = pr.rows[0];
+    }
+
     // Primary: first of linked_user_ids if provided, else linked_user_id
     const primaryUser = (Array.isArray(linked_user_ids) && linked_user_ids[0]) || linked_user_id || null;
     const result = await query(
-      `INSERT INTO crm_representatives (organization_id, name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent, notes, linked_user_id, indicator_type, segment_ids, source, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
-      [org.organization_id, name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent || 0, notes, primaryUser, indicator_type || 'representante', JSON.stringify(segment_ids || []), source || null, req.userId]
+      `INSERT INTO crm_representatives (organization_id, name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent, notes, linked_user_id, indicator_type, segment_ids, source, document_type, trade_name, parent_id, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING *`,
+      [org.organization_id, name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent || 0, notes, primaryUser, indicator_type || 'representante', JSON.stringify(segment_ids || []), source || null, docType, trade_name || null, parent?.id || null, req.userId]
     );
     const rep = result.rows[0];
     if (areas) await saveIndicatorAreas(rep.id, areas);
@@ -5510,16 +5689,29 @@ router.put('/representatives/:id', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const { name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent, notes, linked_user_id, linked_user_ids, is_active, indicator_type, segment_ids, areas, source } = req.body;
+    const { name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent, notes, linked_user_id, linked_user_ids, is_active, indicator_type, segment_ids, areas, source, document_type, trade_name, parent_id } = req.body;
     if (source !== undefined) { try { await ensureIndicatorSourcesSchema(); } catch(_){} }
+    try { await ensureIndicatorHierarchySchema(); } catch(_){}
+
+    const docError = validateDocument(cpf_cnpj);
+    if (docError) return res.status(400).json({ error: docError });
+    const docType = resolveDocumentType(document_type, cpf_cnpj);
+
+    let parentId = parent_id || null;
+    if (parentId) {
+      if (parentId === req.params.id) return res.status(400).json({ error: 'Uma empresa não pode ser vinculada a si mesma' });
+      const pr = await query(`SELECT id FROM crm_representatives WHERE id = $1 AND organization_id = $2`, [parentId, org.organization_id]);
+      if (!pr.rows[0]) return res.status(400).json({ error: 'Empresa vinculada inválida' });
+    }
+
     const primaryUser = (Array.isArray(linked_user_ids) && linked_user_ids[0]) || linked_user_id || null;
     const result = await query(
       `UPDATE crm_representatives SET name=$1, email=$2, phone=$3, cpf_cnpj=$4, city=$5, state=$6, address=$7, zip_code=$8,
        commission_percent=$9, notes=$10, linked_user_id=$11, is_active=COALESCE($12, is_active),
        indicator_type=COALESCE($13, indicator_type), segment_ids=COALESCE($14::jsonb, segment_ids),
-       source=$15, updated_at=NOW()
-       WHERE id=$16 AND organization_id=$17 RETURNING *`,
-      [name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent || 0, notes, primaryUser, is_active, indicator_type || null, segment_ids ? JSON.stringify(segment_ids) : null, source ?? null, req.params.id, org.organization_id]
+       source=$15, document_type=$16, trade_name=$17, parent_id=$18, updated_at=NOW()
+       WHERE id=$19 AND organization_id=$20 RETURNING *`,
+      [name, email, phone, cpf_cnpj, city, state, address, zip_code, commission_percent || 0, notes, primaryUser, is_active, indicator_type || null, segment_ids ? JSON.stringify(segment_ids) : null, source ?? null, docType, trade_name || null, parentId, req.params.id, org.organization_id]
     );
     if (areas !== undefined) await saveIndicatorAreas(req.params.id, areas);
     if (linked_user_ids !== undefined || linked_user_id !== undefined) {
@@ -5540,6 +5732,8 @@ router.delete('/representatives/:id', async (req, res) => {
     if (!org) return res.status(403).json({ error: 'No organization' });
 
     await query(`UPDATE crm_deals SET representative_id = NULL WHERE representative_id = $1`, [req.params.id]);
+    // Representantes vinculados à empresa continuam existindo, só perdem o vínculo
+    try { await query(`UPDATE crm_representatives SET parent_id = NULL WHERE parent_id = $1`, [req.params.id]); } catch(_) {}
     await query(`DELETE FROM crm_representatives WHERE id = $1 AND organization_id = $2`, [req.params.id, org.organization_id]);
     res.json({ success: true });
   } catch (error) {
